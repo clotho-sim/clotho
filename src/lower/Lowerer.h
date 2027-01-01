@@ -1710,7 +1710,7 @@ struct PcaSiteIds {
 
 // Design-wide force / assign targets, shared by every Lowerer. The targets are found
 // before anything lowers (scan_pca_targets), so every instance has its state
-// (ir::Module::force_states) before any body that writes it is finished, whichever top
+// (ir::SignalInfo::force) before any body that writes it is lowered, whichever top
 // or Lowerer that body belongs to: a write through a handle may lower on the globals
 // Lowerer.
 //
@@ -1739,6 +1739,12 @@ struct PcaTargets {
     std::vector<std::pair<const slang::ast::ValueSymbol*, bool>> unscoped;
     // Flat signal -> the site ids handed out so far.
     ankerl::unordered_dense::map<uint32_t, PcaSiteIds> ids;
+    // The internal variable of each `ref` port -> what it is connected to, whose storage it
+    // shares (build_inout_aliases), under every top. Found with the targets.
+    ankerl::unordered_dense::map<const Symbol*, const ValueSymbol*> shared_storage;
+
+    // The variable whose storage `v` names, through any chain of `ref` ports.
+    [[nodiscard]] const ValueSymbol& storage_of(const ValueSymbol& v) const;
 };
 
 // Walks the elaborated AST of one top module into an ir::Module.
@@ -1995,6 +2001,10 @@ public:
     // Find every variable a `force` / procedural `assign` in a procedural block of
     // the design targets, before anything lowers (PcaTargets).
     static void scan_pca_targets(const RootSymbol& root, PcaTargets& out);
+
+    // Add `v` to the members or unscoped variables of `pca`. One not yet listed is added only if
+    // `create`.
+    static void note_pca_target(PcaTargets& pca, const ValueSymbol& v, bool assign, bool create);
 
     // Diagnostics for members this Lowerer recovered past, and whether it did so
     // at all. Drained by lower_compilation once the walk finishes.
@@ -3314,7 +3324,7 @@ private:
     // -- Procedural continuous assignment: force / release (LRM 10.6.2) --
     //
     // Whole-scalar variables (integral or real) and nets. Variables carry their
-    // state in the module (ir::Module::force_states); nets carry theirs below.
+    // state on their signals (ir::SignalInfo::force); nets carry theirs below.
     // Nets, bit/part/element-selects and aggregates are guarded loud below.
     PcaTargets  own_pca_;
     PcaTargets* pca_ = &own_pca_;
@@ -3476,9 +3486,9 @@ private:
 
     const ValueSymbol* force_target_var(const Expression& lhs);
 
-    // The force / procedural `assign` state of `sym`'s signal, or null when no statement
-    // targets it.
-    const ir::ForceState* force_state_of(const ValueSymbol& sym);
+    // The force / procedural `assign` state of `sym`'s signal, or nullopt when nothing can
+    // hold it.
+    std::optional<ir::ForceState> force_state_of(const ValueSymbol& sym);
 
     void scan_force_targets(const Statement& body);
 
