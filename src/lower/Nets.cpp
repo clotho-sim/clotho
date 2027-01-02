@@ -1425,7 +1425,7 @@ std::vector<const Expression*> Lowerer::force_held_targets(const Expression& lhs
       lhs,
       [&](const Expression& place) {
           const ValueSymbol* root = lvalue_root(place);
-          if (root != nullptr && force_state_of(*root) != nullptr) {
+          if (root != nullptr && force_state_of(*root).has_value()) {
               held.push_back(&place);
           }
       },
@@ -1831,9 +1831,12 @@ const ValueSymbol* Lowerer::force_target_var(const Expression& lhs) {
     return (sym != nullptr && !is_net) ? sym : nullptr;
 }
 
-const ir::ForceState* Lowerer::force_state_of(const ValueSymbol& sym) {
+std::optional<ir::ForceState> Lowerer::force_state_of(const ValueSymbol& sym) {
     const auto sit = sigmap_.find(&canonical_value_symbol(sym));
-    return sit == sigmap_.end() ? nullptr : module_.force_state(sit->second);
+    if (sit == sigmap_.end() || !module_.signal(sit->second).force.holdable()) {
+        return std::nullopt;
+    }
+    return module_.signal(sit->second).force;
 }
 
 // Classify-pass scan: register a net `force` site for every `force` of a net in a
@@ -1865,10 +1868,74 @@ void Lowerer::scan_force_targets(const Statement& body) {
 // inside a task or function"), but a subroutine can also `assign` one of theirs.
 void Lowerer::scan_pca_targets(const RootSymbol& root, PcaTargets& out) {
     struct Scan : ASTVisitor<Scan, VisitFlags::AllGood> {
-        PcaTargets* out         = nullptr;
-        bool        in_block    = false;
-        bool        subroutines = false; // look for the `assign`s of subroutines
+        PcaTargets* out            = nullptr;
+        bool        in_block       = false;
+        bool        subroutines    = false; // look for the `assign`s of subroutines
+        bool        uninstantiated = false;
+        // Every instance body the first walk reaches, by definition: where a `ref` port can be.
+        ankerl::unordered_dense::map<const slang::ast::DefinitionSymbol*,
+                                     std::vector<const slang::ast::InstanceBodySymbol*>>
+          bodies;
 
+        void handle(const InstanceSymbol& inst) {
+            if (!subroutines && !uninstantiated) {
+                bodies[&inst.body.getDefinition()].push_back(&inst.body);
+                note_ref_ports(inst);
+            }
+            visitDefault(inst);
+        }
+        void handle(const slang::ast::GenerateBlockSymbol& block) {
+            const Restore<bool> outer(uninstantiated, uninstantiated || block.isUninstantiated);
+            visitDefault(block);
+        }
+        // The variable each `ref` port of `inst` is (LRM 23.3.3.2). A connection that cannot
+        // be the port's storage is refused where the port is bound (build_inout_aliases).
+        void note_ref_ports(const InstanceSymbol& inst) {
+            for (const PortConnection* pc : inst.getPortConnections()) {
+                if (pc->port.kind != SymbolKind::Port) {
+                    continue;
+                }
+                const auto&       port  = pc->port.as<PortSymbol>();
+                const Expression* expr  = pc->getExpression();
+                const auto*       inner = port.direction == slang::ast::ArgumentDirection::Ref && port.internalSymbol
+                                            ? port.internalSymbol->as_if<ValueSymbol>()
+                                            : nullptr;
+                if (inner == nullptr || expr == nullptr) {
+                    continue;
+                }
+                const Expression& conn = unwrap_lvalue_elem(*expr);
+                if (port_share(port, conn) == PortShare::Ok) {
+                    out->shared_storage.emplace(inner, &canonical_value_symbol(conn.as<ValueExpressionBase>().symbol));
+                }
+            }
+        }
+        // A `ref` port that is a target makes the variable it is connected to one, in every
+        // instance of its type.
+        void follow_ref_ports() {
+            if (out->shared_storage.empty()) {
+                return; // no `ref` ports: every member is its own storage
+            }
+            for (size_t k = 0; k < out->members.size(); ++k) {
+                const PcaTargets::Member m = out->members[k];
+                const auto same = bodies.find(&m.body->getDefinition());
+                if (same == bodies.end()) {
+                    continue; // a body the first walk did not reach
+                }
+                for (const slang::ast::InstanceBodySymbol* body : same->second) {
+                    if (!body->hasSameType(*m.body)) {
+                        continue;
+                    }
+                    const auto* twin = symbol_at_path(*body, m.path);
+                    const auto* vs   = twin != nullptr ? twin->as_if<ValueSymbol>() : nullptr;
+                    assert(vs != nullptr && "every instance of a type has its members");
+                    const ValueSymbol& c       = canonical_value_symbol(*vs);
+                    const ValueSymbol& storage = out->storage_of(c);
+                    if (&storage != &c && storage.kind != SymbolKind::Net) {
+                        note_pca_target(*out, storage, m.assign, /*create=*/true);
+                    }
+                }
+            }
+        }
         void handle(const SubroutineSymbol& subroutine) {
             if (subroutines) {
                 visitDefault(subroutine);
@@ -1896,33 +1963,7 @@ void Lowerer::scan_pca_targets(const RootSymbol& root, PcaTargets& out) {
             if ((!t.isIntegral() && !t.isFloating()) || v.kind == SymbolKind::Net) {
                 return;
             }
-            const Scope* owner = v.getParentScope();
-            while (owner != nullptr && owner->asSymbol().kind != SymbolKind::InstanceBody) {
-                owner = owner->asSymbol().getParentScope();
-            }
-            if (owner == nullptr) {
-                for (auto& [sym, a] : out->unscoped) {
-                    if (sym == &v) {
-                        a = a || assign;
-                        return;
-                    }
-                }
-                if (in_block) {
-                    out->unscoped.emplace_back(&v, assign);
-                }
-                return;
-            }
-            const auto&                 body = owner->asSymbol().as<slang::ast::InstanceBodySymbol>();
-            const std::vector<uint32_t> path = member_ordinal_path(v, body);
-            for (PcaTargets::Member& m : out->members) {
-                if (m.path == path && m.body->hasSameType(body)) {
-                    m.assign = m.assign || assign;
-                    return;
-                }
-            }
-            if (in_block) {
-                out->members.push_back({ .body = &body, .path = path, .assign = assign });
-            }
+            note_pca_target(*out, v, assign, in_block);
         }
     };
     Scan v;
@@ -1931,6 +1972,9 @@ void Lowerer::scan_pca_targets(const RootSymbol& root, PcaTargets& out) {
     if (out.members.empty() && out.unscoped.empty()) {
         return;
     }
+    // Followed twice: before, so a subroutine's `assign` of the variable behind a `ref` port
+    // finds it listed, and after, so that of a port reaches its variable.
+    v.follow_ref_ports();
     v.subroutines = true;
     root.visit(v);
     std::vector<const ClassType*> classes;
@@ -1947,24 +1991,69 @@ void Lowerer::scan_pca_targets(const RootSymbol& root, PcaTargets& out) {
     for (const ClassType* c : classes) {
         c->visit(v);
     }
+    v.follow_ref_ports();
 }
 
 namespace {
 
-// Give `state`, `fresh` if it has none of its signals yet, those it lacks; `assign` for the
-// target of a procedural `assign`. `signal(suffix)` makes each.
+// Give `state` the signals it lacks, all of them if it has none; `assign` for the target of a
+// procedural `assign`. `signal(suffix)` makes each.
 template<typename NewSignal>
-void fill_force_state(ir::ForceState& state, bool fresh, bool assign, NewSignal signal) {
-    if (fresh) {
+void fill_force_state(ir::ForceState& state, bool assign, NewSignal signal) {
+    if (!state.holdable()) {
         state.force_site = signal("$force_site");
         state.releases   = signal("$releases");
     }
-    if (assign && !state.assign_site) {
+    if (assign && state.assign_site == ir::kNoSignal) {
         state.assign_site = signal("$assign_site");
     }
 }
 
 } // namespace
+
+void Lowerer::note_pca_target(PcaTargets& pca, const ValueSymbol& v, bool assign, bool create) {
+    const Scope* owner = v.getParentScope();
+    while (owner != nullptr && owner->asSymbol().kind != SymbolKind::InstanceBody) {
+        owner = owner->asSymbol().getParentScope();
+    }
+    if (owner == nullptr) {
+        for (auto& [sym, a] : pca.unscoped) {
+            if (sym == &v) {
+                a = a || assign;
+                return;
+            }
+        }
+        if (create) {
+            pca.unscoped.emplace_back(&v, assign);
+        }
+        return;
+    }
+    const auto&                 body = owner->asSymbol().as<slang::ast::InstanceBodySymbol>();
+    const std::vector<uint32_t> path = member_ordinal_path(v, body);
+    for (PcaTargets::Member& m : pca.members) {
+        if (m.path == path && m.body->hasSameType(body)) {
+            m.assign = m.assign || assign;
+            return;
+        }
+    }
+    if (create) {
+        pca.members.push_back({ .body = &body, .path = path, .assign = assign });
+    }
+}
+
+const ValueSymbol& PcaTargets::storage_of(const ValueSymbol& v) const {
+    const ValueSymbol* at = &v;
+    // A chain visits each port once.
+    for (size_t step = 0; step <= shared_storage.size(); ++step) {
+        const auto next = shared_storage.find(at);
+        if (next == shared_storage.end()) {
+            return *at;
+        }
+        at = next->second;
+    }
+    assert(false && "ref ports connected in a cycle");
+    std::abort();
+}
 
 // The state of each package, `$unit` and class-static target (PcaTargets::
 // unscoped), owned by the variable's own unit as the variable is, so every top
@@ -1972,10 +2061,9 @@ void fill_force_state(ir::ForceState& state, bool fresh, bool assign, NewSignal 
 // package variables are registered and before any of their writers lowers.
 void Lowerer::alloc_unscoped_pca_states() {
     for (const auto& [sym, assign] : pca_->unscoped) {
-        const ir::Signal v          = signal_of(*sym);
-        const auto [it, inserted]   = module_.force_states.try_emplace(static_cast<uint32_t>(v));
-        ir::ForceState&  fs         = it->second;
-        const auto       state      = [&](const char* tag) {
+        const ir::Signal v     = signal_of(*sym);
+        ir::ForceState   fs    = module_.signal(v).force;
+        const auto       state = [&](const char* tag) {
             ir::SignalInfo info;
             info.name = module_.signal(v).name + tag;
             info.type = make_int_type(32, false);
@@ -1983,7 +2071,8 @@ void Lowerer::alloc_unscoped_pca_states() {
             own_signal(s, owner_in(sym->getParentScope()));
             return s;
         };
-        fill_force_state(fs, inserted, assign, state);
+        fill_force_state(fs, assign, state);
+        module_.set_force_state(v, fs);
     }
 }
 
@@ -2093,7 +2182,7 @@ void Lowerer::register_net_force_site(const Expression& lhs, const ValueSymbol& 
 // (LRM 25.9). Every top does the same for its own instances, so the type's
 // instances under every top carry the state.
 //
-// Runs once Collect has registered every instance of the top and before Classify
+// Runs once Collect has registered every instance of every top and before Classify
 // or Emit appends to any. Members are taken in scan order for every instance, so
 // every instance of a type appends its state signals in the same order.
 void Lowerer::join_pca_targets() {
@@ -2111,9 +2200,10 @@ void Lowerer::join_pca_targets() {
                 // The storage the member names, which a port can alias to its
                 // connection (an inout, or an input or output the parent binds,
                 // bind_value_port); the state goes with the storage, into the
-                // instance that owns it.
+                // instance that owns it. That of a `ref` port is a member itself
+                // (scan_pca_targets).
                 const ValueSymbol& c = canonical_value_symbol(*vs);
-                if (c.kind == SymbolKind::Net) {
+                if (c.kind == SymbolKind::Net || pca_->shared_storage.contains(&c)) {
                     continue;
                 }
                 const ir::Signal tsig  = signal_of(c);
@@ -2133,10 +2223,9 @@ void Lowerer::join_pca_targets() {
                     scope_id = scope->second.index;
                 }
                 ir::InstanceScope* node = scope_node(scope_id);
-                const auto [it, inserted] = module_.force_states.try_emplace(static_cast<uint32_t>(tsig));
-                ir::ForceState& fs        = it->second;
-                fill_force_state(
-                  fs, inserted, m.assign, [&](const char* tag) { return new_pca_state(tag, tsig, node); });
+                ir::ForceState     fs   = module_.signal(tsig).force;
+                fill_force_state(fs, m.assign, [&](const char* tag) { return new_pca_state(tag, tsig, node); });
+                module_.set_force_state(tsig, fs);
             }
         }
     }
@@ -2394,14 +2483,11 @@ std::optional<Lowerer::Override> Lowerer::bind_force(const OverrideTarget& targe
         const auto [net, index] = *site->second;
         return Override{ .target = target, .id = index + 1, .where = Override::Net{ .net = net, .site = index } };
     }
-    const ir::ForceState* fs = force_state_of(*sym);
-    if (fs == nullptr) {
+    const std::optional<ir::ForceState> fs = force_state_of(*sym);
+    if (!fs) {
         // The Classify scan registers every target of a force statement in this
         // top's procedural blocks. What is left is a target that scan never met.
         unsupported(E(205), kUnregisteredForce);
-    }
-    if (is_externally_driven_port(*sym)) {
-        unsupported(E(202), "force on an input or inout port variable is not supported");
     }
     const ir::Signal v = signal_of(*sym);
     return Override{ .target = target,
@@ -2412,19 +2498,19 @@ std::optional<Lowerer::Override> Lowerer::bind_force(const OverrideTarget& targe
 // One target of a procedural continuous `assign` (LRM 10.6.1) -- variables only.
 Lowerer::Override Lowerer::bind_procedural_assign(const OverrideTarget& target) {
     const ValueSymbol*    sym = pca_target_var(*target.expr, "procedural continuous assign");
-    const ir::ForceState* fs  = force_state_of(*sym);
-    if (fs == nullptr) {
+    const std::optional<ir::ForceState> fs  = force_state_of(*sym);
+    if (!fs) {
         unsupported(E(206),
                     "procedural continuous assign on a hierarchical or cross-scope target "
                     "is not supported");
     }
-    if (!fs->assign_site) {
+    if (fs->assign_site == ir::kNoSignal) {
         internal_error("internal: scan_pca_targets missed a procedural assign");
     }
     const ir::Signal v = signal_of(*sym);
     return Override{ .target = target,
                      .id     = ++pca_->ids[static_cast<uint32_t>(v)].assign,
-                     .where  = Override::Variable{ .signal = v, .state = *fs->assign_site, .above = fs->force_site } };
+                     .where  = Override::Variable{ .signal = v, .state = fs->assign_site, .above = fs->force_site } };
 }
 
 // The value a force or procedural `assign` gives its targets: the right-hand side, or, for a
@@ -2642,19 +2728,10 @@ const MemberAccessExpression* Lowerer::vif_member_access(const Expression& lhs) 
     }
 }
 
-// Common target resolution for force / assign / release / deassign: the whole
-// integral variable, with the shape and port guards. Fails loud on any shape
-// Phase 1 does not handle. `verb` names the statement in the diagnostic.
-// An input/inout-port variable is driven from outside via a port-copy
-// continuous process that is not force_site-aware, so release/deassign could
-// not reestablish the external driver (LRM 10.6). Internal vars and output
-// ports (driven inside, by a gated assign / procedural write) are handled.
-// TODO: force-wake port-copy drivers to lift this.
-bool Lowerer::is_externally_driven_port(const ValueSymbol& sym) {
-    const ir::SignalInfo::Direction dir = module_.signals()[static_cast<uint32_t>(signal_of(sym))].dir;
-    return dir == ir::SignalInfo::Direction::Input || dir == ir::SignalInfo::Direction::Inout;
-}
-
+// The variable a procedural continuous `assign` targets, with the shape and port guards. Fails
+// loud on any shape Phase 1 does not handle. `verb` names the statement in the diagnostic.
+// An input port variable takes no assignment (LRM 6.5), which slang reports where the
+// statement names the port itself, not where it names a `ref` port connected to it.
 const ValueSymbol* Lowerer::pca_target_var(const Expression& lhs, const char* verb) {
     const ValueSymbol* sym = force_target_var(lhs);
     if (sym == nullptr) {
@@ -2668,8 +2745,8 @@ const ValueSymbol* Lowerer::pca_target_var(const Expression& lhs, const char* ve
                     std::string(verb) + " is only supported on a whole integral or real variable or a "
                                         "concatenation of them (LRM 10.6.1); other types are not yet supported");
     }
-    if (is_externally_driven_port(*sym)) {
-        unsupported(E(202), std::string(verb) + " on an input or inout port variable is not supported");
+    if (module_.signals()[static_cast<uint32_t>(signal_of(*sym))].dir == ir::SignalInfo::Direction::Input) {
+        illegal(E(202), std::string(verb) + " of an input port variable is illegal (LRM 6.5)");
     }
     return sym;
 }
@@ -2843,8 +2920,8 @@ void Lowerer::release_variable(const Expression& lv, bool release, hir::Builder&
                       " is only supported on a whole variable/net, a constant bit/part-select of a net, or a "
                       "concatenation of these (LRM 10.6)");
     }
-    const ir::ForceState* fs = force_state_of(*sym);
-    if (fs == nullptr) {
+    const std::optional<ir::ForceState> fs = force_state_of(*sym);
+    if (!fs) {
         // release/deassign of a variable never forced/assigned is a legal no-op
         // (LRM 10.6): no site state to clear, and the value already holds.
         return;
@@ -2862,10 +2939,10 @@ void Lowerer::release_variable(const Expression& lv, bool release, hir::Builder&
             const ir::Index next  = b.binary(hir::Inst::Tag::Add, count, iconst(i32, 1, b, l), l);
             b.write(b.signal(fs->releases, l), next, l);
         });
-    } else if (fs->assign_site) {
+    } else if (fs->assign_site != ir::kNoSignal) {
         // deassign (LRM 10.6.1): end the procedural continuous assign; the value
         // holds. A never-assigned variable is a no-op (no assign_site).
-        const ir::Place site_lv = b.signal(*fs->assign_site, l);
+        const ir::Place site_lv = b.signal(fs->assign_site, l);
         const ir::Index none    = site_const(0, b, l);
         b.write(site_lv, none, l, {}, ir::OverrideWrite{ ir::OverrideKind::AssignState });
     }
